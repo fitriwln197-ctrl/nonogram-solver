@@ -15,7 +15,7 @@
 //    many placements, fall back to branching on a single cell of the most
 //    constrained line. The order is fixed, so the search is fully
 //    deterministic.
-//  * Work budgets are counted in propagate calls, never in wall-clock
+//  * Work budgets are counted in line-solve calls, never in wall-clock
 //    time, so two executions of the same input write byte-identical
 //    outputs, and the whole set always finishes well inside the 60 s
 //    wall budget.
@@ -86,17 +86,37 @@ function compileLine(n: number, clue: number[]): LineProg {
   return prog;
 }
 
-interface Reach {
-  fwd: Uint8Array; // (n+1) x s: states reachable before cell i
-  bwd: Uint8Array; // (n+1) x s: states that can still reach acceptance from cell i
+// Shared scratch buffers for line solving, grown on demand. Reusing them
+// (instead of allocating per line) is the main speed win: a search calls
+// the line solver hundreds of thousands of times.
+let scratchFwd = new Uint8Array(0);
+let scratchBwd = new Uint8Array(0);
+let scratchCur = new Float64Array(0);
+let scratchNxt = new Float64Array(0);
+function ensureScratch(n: number, s: number): void {
+  const need = (n + 1) * s;
+  if (scratchFwd.length < need) {
+    scratchFwd = new Uint8Array(need);
+    scratchBwd = new Uint8Array(need);
+  }
+  if (scratchCur.length < s) {
+    scratchCur = new Float64Array(s);
+    scratchNxt = new Float64Array(s);
+  }
 }
 
 // Forward/backward reachable states of a line given its known cells.
+// Writes into the shared scratch buffers; callers must use the result
+// before any other lineReach call.
 function lineReach(cells: Int8Array, prog: LineProg): Reach {
   const n = prog.n;
   const s = prog.s;
-  const fwd = new Uint8Array((n + 1) * s);
-  const bwd = new Uint8Array((n + 1) * s);
+  ensureScratch(n, s);
+  const fwd = scratchFwd;
+  const bwd = scratchBwd;
+  const size = (n + 1) * s;
+  fwd.fill(0, 0, size);
+  bwd.fill(0, 0, size);
   fwd[prog.start] = 1;
   for (let i = 0; i < n; i++) {
     const base = i * s;
@@ -139,6 +159,7 @@ function lineReach(cells: Int8Array, prog: LineProg): Reach {
 // cells: Int8Array of length n, -1 unknown, 0 empty, 1 filled (updated in place).
 // Returns 1 when at least one cell changed, 0 when nothing changed, -1 on contradiction.
 function deduceLine(cells: Int8Array, prog: LineProg): number {
+  lineSolves++;
   const n = prog.n;
   const s = prog.s;
   const { fwd, bwd } = lineReach(cells, prog);
@@ -182,11 +203,13 @@ function countPlacements(cells: Int8Array, prog: LineProg, cap: number): number 
   const n = prog.n;
   const s = prog.s;
   const { fwd, bwd } = lineReach(cells, prog);
-  let cur = new Float64Array(s);
-  let nxt = new Float64Array(s);
+  ensureScratch(n, s);
+  let cur = scratchCur;
+  let nxt = scratchNxt;
+  cur.fill(0, 0, s);
   cur[prog.start] = 1;
   for (let i = 0; i < n; i++) {
-    nxt.fill(0);
+    nxt.fill(0, 0, s);
     const base = i * s;
     const next = (i + 1) * s;
     const known = cells[i];
@@ -296,19 +319,33 @@ function parsePuzzle(text: string): Puzzle {
   return { w, h, rowClues, colClues, grid, rowProgs, colProgs };
 }
 
-// Work accounting: every propagate call is one deterministic work unit.
-// The driver caps total work across the set so the run always finishes
-// well inside the 60 s wall budget, on any machine speed.
-let workUsed = 0;
+// Work accounting: every deduceLine call is one deterministic work unit.
+// Counting line solves (not propagate calls or wall time) keeps the run
+// deterministic and bounds total time, since a propagate call's cost
+// varies with how far its cascade spreads.
+let lineSolves = 0;
 
 // Propagate until stable. Returns false on contradiction.
-function propagate(p: Puzzle): boolean {
-  workUsed++;
+// When seed is given, only those lines start dirty: the caller guarantees
+// every other line is already stable, so only lines touching a changed
+// cell can become unstable. This makes propagation after a search branch
+// far cheaper than re-solving the whole grid.
+function propagate(p: Puzzle, seed: number[] | null = null): boolean {
   const { w, h, grid } = p;
   const total = w + h;
-  const dirty = new Uint8Array(total).fill(1);
+  const dirty = new Uint8Array(total);
   const stack: number[] = [];
-  for (let i = total - 1; i >= 0; i--) stack.push(i);
+  if (seed === null) {
+    dirty.fill(1);
+    for (let i = total - 1; i >= 0; i--) stack.push(i);
+  } else {
+    for (const i of seed) {
+      if (!dirty[i]) {
+        dirty[i] = 1;
+        stack.push(i);
+      }
+    }
+  }
   const line = new Int8Array(Math.max(w, h));
   while (stack.length > 0) {
     const idx = stack.pop() as number;
@@ -390,7 +427,7 @@ function pickBranchLine(
   cands.sort(
     (a, b) => a.u - b.u || (a.isRow === b.isRow ? a.index - b.index : a.isRow ? -1 : 1),
   );
-  const take = Math.min(cands.length, 10);
+  const take = Math.min(cands.length, 3);
   let best: { isRow: boolean; index: number; count: number; cells: Int8Array } | null = null;
   for (let k = 0; k < take; k++) {
     const cand = cands[k];
@@ -443,7 +480,7 @@ const LINE_BRANCH_MAX = 24;
 function dfs(p: Puzzle, filledFirst: boolean): boolean {
   if (budgetHit) return false;
   searchNodes++;
-  if (workUsed > workLimit) {
+  if (lineSolves > workLimit) {
     budgetHit = true;
     return false;
   }
@@ -454,10 +491,18 @@ function dfs(p: Puzzle, filledFirst: boolean): boolean {
   if (branch.count <= LINE_BRANCH_MAX) {
     const prog = branch.isRow ? p.rowProgs[branch.index] : p.colProgs[branch.index];
     const placements = enumeratePlacements(branch.cells, prog, LINE_BRANCH_MAX, filledFirst);
+    // Crossing lines of the branched line: they are the only ones that
+    // can become unstable when this line's cells change.
+    const seed: number[] = [];
+    if (branch.isRow) {
+      for (let c = 0; c < w; c++) seed.push(h + c);
+    } else {
+      for (let r = 0; r < h; r++) seed.push(r);
+    }
     for (const pl of placements) {
       grid.set(saved);
       applyLine(p, branch.isRow, branch.index, pl);
-      if (propagate(p) && dfs(p, filledFirst)) return true;
+      if (propagate(p, seed) && dfs(p, filledFirst)) return true;
       if (budgetHit) {
         grid.set(saved);
         return false;
@@ -485,10 +530,12 @@ function dfs(p: Puzzle, filledFirst: boolean): boolean {
     }
   }
   const order = filledFirst ? [1, 0] : [0, 1];
+  const br = Math.floor(pos / w);
+  const bc = pos - br * w;
   for (const v of order) {
     grid.set(saved);
     grid[pos] = v;
-    if (propagate(p) && dfs(p, filledFirst)) return true;
+    if (propagate(p, [br, h + bc]) && dfs(p, filledFirst)) return true;
     if (budgetHit) {
       grid.set(saved);
       return false;
@@ -498,16 +545,16 @@ function dfs(p: Puzzle, filledFirst: boolean): boolean {
   return false;
 }
 
-// Work budget for one puzzle, in propagate calls, scaled to its size.
+// Work budget for one puzzle, in deduceLine calls, scaled to its size.
 function puzzleWorkBudget(p: Puzzle): number {
   const side = Math.max(p.w, p.h);
-  if (side <= 30) return 6000;
-  if (side <= 50) return 12000;
-  return 20000;
+  if (side <= 30) return 20000;
+  if (side <= 50) return 40000;
+  return 60000;
 }
 
 function solvePuzzle(p: Puzzle): boolean {
-  const cap = (extra: number): number => Math.min(workUsed + extra, TOTAL_WORK_CAP);
+  const cap = (extra: number): number => Math.min(lineSolves + extra, TOTAL_WORK_CAP);
   workLimit = cap(puzzleWorkBudget(p));
   searchNodes = 0;
   budgetHit = false;
@@ -515,8 +562,8 @@ function solvePuzzle(p: Puzzle): boolean {
   if (countUnknown(p) === 0) return true;
   if (dfs(p, true)) return true;
   if (!budgetHit) return false;
-  // Budget spent: retry once with a larger budget and the opposite order.
-  workLimit = cap(puzzleWorkBudget(p) * 2);
+  // Budget spent: retry once with the same budget and the opposite order.
+  workLimit = cap(puzzleWorkBudget(p));
   searchNodes = 0;
   budgetHit = false;
   p.grid.fill(-1);
@@ -529,9 +576,9 @@ function solvePuzzle(p: Puzzle): boolean {
 // Driver: one run over the whole set.
 // ---------------------------------------------------------------------------
 
-// Total work cap for the whole set, in propagate calls. Keeps the run
+// Total work cap for the whole set, in deduceLine calls. Keeps the run
 // well inside the 60 s wall budget even if several puzzles resist search.
-const TOTAL_WORK_CAP = 60000;
+const TOTAL_WORK_CAP = 300000;
 
 function main(): void {
   const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
@@ -540,7 +587,7 @@ function main(): void {
   for (const id of ids) {
     const text = readFileSync(join(inputDir, id, 'puzzle.txt'), 'utf8');
     const p = parsePuzzle(text);
-    if (workUsed < TOTAL_WORK_CAP) {
+    if (lineSolves < TOTAL_WORK_CAP) {
       solvePuzzle(p);
     } else {
       // Work cap reached: only propagate (cheap, deterministic) so the
