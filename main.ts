@@ -306,7 +306,8 @@ function parsePuzzle(text: string): Puzzle {
   const h = first[1];
   const clueAt = (i: number): number[] => {
     const s = lines[1 + i] ?? '';
-    if (s === '') return [];
+    // An empty clue is written as "0" by the generator, or as a blank line.
+    if (s === '' || s === '0') return [];
     return s.split(/\s+/).map(Number);
   };
   const rowClues: number[][] = [];
